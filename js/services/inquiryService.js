@@ -125,14 +125,18 @@ export class InquiryService {
       // 4. Priority B: Submit via direct Supabase REST API (Protected by RLS)
       if (SUPABASE_CONFIG.isConfigured()) {
         const restUrl = `${SUPABASE_CONFIG.url}/rest/v1/inquiries`;
+        const restHeaders = {
+          'Content-Type': 'application/json',
+          'apikey': SUPABASE_CONFIG.anonKey,
+          'Prefer': 'return=minimal'
+        };
+        if (!SUPABASE_CONFIG.anonKey.startsWith('sb_publishable_')) {
+          restHeaders['Authorization'] = `Bearer ${SUPABASE_CONFIG.anonKey}`;
+        }
+
         const restRes = await fetch(restUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'apikey': SUPABASE_CONFIG.anonKey,
-            'Authorization': `Bearer ${SUPABASE_CONFIG.anonKey}`,
-            'Prefer': 'return=representation'
-          },
+          headers: restHeaders,
           body: JSON.stringify({
             inquiry_type: inquiryType,
             customer_name: payload.customer_name.trim(),
@@ -141,7 +145,7 @@ export class InquiryService {
             preferred_location: payload.preferred_location || null,
             product_id: payload.product_id || 'MULTI-VIEWING',
             product_name: payload.product_name || (inquiryType === 'viewing_appointment' ? `Private Viewing Selection (${payload.selected_products?.length || 0} Pieces)` : 'Heritage Jewellery Piece'),
-            selected_products: payload.selected_products || null,
+            selected_products: payload.selected_products || [],
             message: payload.message ? payload.message.trim() : (inquiryType === 'viewing_appointment' ? 'Private viewing appointment request' : ''),
             status: 'new',
             notification_status: 'pending'
@@ -149,9 +153,15 @@ export class InquiryService {
         });
 
         if (restRes.ok) {
-          const insertedRecords = await restRes.json();
-          const record = insertedRecords[0] || {};
-          const inquiryId = record.id || `inq_${Date.now()}`;
+          const textBody = await restRes.text();
+          let record = {};
+          if (textBody) {
+            try {
+              const parsed = JSON.parse(textBody);
+              record = Array.isArray(parsed) ? (parsed[0] || {}) : parsed;
+            } catch (_) {}
+          }
+          const inquiryId = record.id || `KYK-DB-${Date.now().toString(36).toUpperCase()}`;
           this._saveToLocalArchive(payload, inquiryId, 'saved_to_supabase_table');
 
           return {

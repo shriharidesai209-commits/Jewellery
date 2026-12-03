@@ -8,14 +8,14 @@
 
 export const SUPABASE_CONFIG = {
   // Public project URL (e.g. "https://xyzcompany.supabase.co")
-  url: (typeof window !== 'undefined' && window.SUPABASE_CONFIG?.url) ? window.SUPABASE_CONFIG.url : "https://your-project.supabase.co",
+  url: (typeof window !== 'undefined' && window.SUPABASE_CONFIG?.url) ? window.SUPABASE_CONFIG.url : "https://rfhtcdlklabbsnmlplrm.supabase.co",
 
-  // Public Anonymous Key (safe for browser frontend; protected by RLS)
+  // Public Publishable Key (safe for browser frontend; protected by RLS)
   // NEVER use the service_role key here!
-  anonKey: (typeof window !== 'undefined' && window.SUPABASE_CONFIG?.anonKey) ? window.SUPABASE_CONFIG.anonKey : "your-anon-key-placeholder",
+  anonKey: (typeof window !== 'undefined' && window.SUPABASE_CONFIG?.anonKey) ? window.SUPABASE_CONFIG.anonKey : "sb_publishable_Q8t5ivSFFGMjv9buDfqRTg_y9rfTseH",
 
-  // Optional: Deployed Supabase Edge Function URL for server-validated inquiries + Resend email alerts
-  edgeFunctionUrl: (typeof window !== 'undefined' && window.SUPABASE_CONFIG?.edgeFunctionUrl) ? window.SUPABASE_CONFIG.edgeFunctionUrl : "",
+  // Deployed Supabase Edge Function URL for server-validated inquiries + Resend email alerts
+  edgeFunctionUrl: (typeof window !== 'undefined' && window.SUPABASE_CONFIG?.edgeFunctionUrl) ? window.SUPABASE_CONFIG.edgeFunctionUrl : "https://rfhtcdlklabbsnmlplrm.supabase.co/functions/v1/submit-inquiry",
 
   // Indicates whether live credentials have been supplied
   isConfigured: function () {

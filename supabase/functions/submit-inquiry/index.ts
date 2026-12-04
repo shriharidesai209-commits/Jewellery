@@ -40,6 +40,146 @@ interface InquiryPayload {
   honeypot?: string; // Bot trap
 }
 
+interface ChannelDispatchResult {
+  channel: "email" | "sms" | "whatsapp";
+  status: "delivered" | "partial" | "failed" | "unconfigured";
+  details?: unknown;
+}
+
+const DEFAULT_OWNER_PHONES = ["+919448753791", "+919148996998"];
+
+function parseOwnerPhones(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return DEFAULT_OWNER_PHONES;
+  const list = raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 7);
+  return list.length > 0 ? list : DEFAULT_OWNER_PHONES;
+}
+
+function formatWhatsAppAddress(addr: string): string {
+  const trimmed = addr.trim();
+  return trimmed.startsWith("whatsapp:") ? trimmed : `whatsapp:${trimmed}`;
+}
+
+function buildAlertText(params: {
+  inquiryId: string;
+  isViewing: boolean;
+  customerName: string;
+  email: string;
+  phone: string;
+  preferredLocation: string;
+  finalProductId: string;
+  finalProductName: string;
+  selectedProducts: SelectedProduct[];
+  message: string;
+}): string {
+  const itemSummary = params.isViewing
+    ? `${params.selectedProducts.length} Pieces: ${params.selectedProducts
+        .map((p) => `${p.name} (${p.sku || p.id})`)
+        .join(", ")}`
+    : `${params.finalProductName} (${params.finalProductId})`;
+
+  const lines = [
+    `KYK Jewellers (1937) - New ${params.isViewing ? "Viewing Request" : "Product Enquiry"}`,
+    `Customer: ${params.customerName}`,
+    `Phone: ${params.phone}`,
+    `Email: ${params.email}`,
+    `Item: ${itemSummary}`,
+  ];
+  if (params.isViewing && params.preferredLocation) {
+    lines.push(`Location: ${params.preferredLocation}`);
+  }
+  if (params.message) {
+    lines.push(`Note: ${params.message}`);
+  }
+  lines.push(`Ref: ${params.inquiryId}`);
+  return lines.join("\n");
+}
+
+async function sendTwilioChannel(opts: {
+  channel: "sms" | "whatsapp";
+  accountSid: string;
+  authToken: string;
+  from: string;
+  recipients: string[];
+  body: string;
+}): Promise<ChannelDispatchResult> {
+  const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${opts.accountSid}/Messages.json`;
+  const authHeader = `Basic ${btoa(`${opts.accountSid}:${opts.authToken}`)}`;
+  const fromAddr = opts.channel === "whatsapp" ? formatWhatsAppAddress(opts.from) : opts.from.trim();
+
+  const perRecipient = await Promise.all(
+    opts.recipients.map(async (recipient) => {
+      const toAddr = opts.channel === "whatsapp" ? formatWhatsAppAddress(recipient) : recipient.trim();
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            Authorization: authHeader,
+          },
+          body: new URLSearchParams({ To: toAddr, From: fromAddr, Body: opts.body }).toString(),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          return { to: recipient, ok: true, sid: data.sid || null };
+        }
+        return { to: recipient, ok: false, error: data.message || `HTTP ${res.status}` };
+      } catch (err) {
+        return { to: recipient, ok: false, error: String(err) };
+      }
+    })
+  );
+
+  const okCount = perRecipient.filter((r) => r.ok).length;
+  const status =
+    okCount === opts.recipients.length
+      ? "delivered"
+      : okCount > 0
+      ? "partial"
+      : "failed";
+  return { channel: opts.channel, status, details: perRecipient };
+}
+
+async function sendFast2Sms(opts: {
+  apiKey: string;
+  recipients: string[];
+  body: string;
+}): Promise<ChannelDispatchResult> {
+  const numbers = opts.recipients
+    .map((p) => p.replace(/[^0-9]/g, "").slice(-10))
+    .filter((n) => n.length === 10)
+    .join(",");
+  if (!numbers) {
+    return { channel: "sms", status: "failed", details: "No valid 10-digit Indian numbers" };
+  }
+  try {
+    const res = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+      method: "POST",
+      headers: {
+        authorization: opts.apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        route: "q",
+        message: opts.body.slice(0, 450),
+        language: "english",
+        flash: 0,
+        numbers,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return {
+      channel: "sms",
+      status: res.ok && data.return !== false ? "delivered" : "failed",
+      details: data,
+    };
+  } catch (err) {
+    return { channel: "sms", status: "failed", details: String(err) };
+  }
+}
+
 serve(async (req: Request) => {
   // 1. Handle CORS Preflight
   if (req.method === "OPTIONS") {
@@ -166,13 +306,31 @@ serve(async (req: Request) => {
 
     const inquiryId = inquiryData.id;
     const createdAt = inquiryData.created_at;
+    const isViewing = inquiry_type === "viewing_appointment";
+    const ownerPhones = parseOwnerPhones(Deno.env.get("OWNER_ALERT_PHONES"));
+    const alertText = buildAlertText({
+      inquiryId,
+      isViewing,
+      customerName: customer_name,
+      email,
+      phone,
+      preferredLocation: preferred_location,
+      finalProductId,
+      finalProductName,
+      selectedProducts: selected_products,
+      message,
+    });
 
-    // 6. Owner Email Notification via Resend
+    const channelResults: Record<string, ChannelDispatchResult> = {
+      email: { channel: "email", status: "unconfigured" },
+      sms: { channel: "sms", status: "unconfigured" },
+      whatsapp: { channel: "whatsapp", status: "unconfigured" },
+    };
+
+    // 6A. Owner Email Notification via Resend
     const resendApiKey = Deno.env.get("RESEND_API_KEY");
     const ownerEmail = Deno.env.get("OWNER_NOTIFICATION_EMAIL") || "kykjewellers1937@gmail.com";
     const senderEmail = Deno.env.get("NOTIFICATION_FROM_EMAIL") || "inquiries@kykjewellers.com";
-
-    let notificationStatus = "unconfigured";
 
     if (resendApiKey) {
       try {
@@ -182,7 +340,6 @@ serve(async (req: Request) => {
           timeStyle: "short",
         });
 
-        const isViewing = inquiry_type === "viewing_appointment";
         const emailSubject = isViewing
           ? `[KYK Salon Viewing Request] ${selected_products.length} Pieces — from ${customer_name}`
           : `[KYK Inquiry] ${finalProductName} — from ${customer_name}`;
@@ -303,24 +460,82 @@ serve(async (req: Request) => {
         });
 
         if (resendRes.ok) {
-          notificationStatus = "delivered";
+          channelResults.email = { channel: "email", status: "delivered" };
         } else {
-          notificationStatus = "failed";
           const errText = await resendRes.text();
           console.warn("Resend email delivery failed:", errText);
+          channelResults.email = { channel: "email", status: "failed", details: errText };
         }
       } catch (emailErr) {
-        notificationStatus = "failed";
         console.warn("Resend fetch exception:", emailErr);
+        channelResults.email = { channel: "email", status: "failed", details: String(emailErr) };
       }
-
-      await supabase
-        .from("inquiries")
-        .update({ notification_status: notificationStatus })
-        .eq("id", inquiryId);
     } else {
-      console.log("RESEND_API_KEY is not set. Inquiry saved with notification_status='unconfigured'.");
+      console.log("RESEND_API_KEY is not set. Email channel unconfigured.");
     }
+
+    // 6B. Owner SMS & WhatsApp Notifications (Twilio / Fast2SMS)
+    const twilioSid = Deno.env.get("TWILIO_ACCOUNT_SID");
+    const twilioToken = Deno.env.get("TWILIO_AUTH_TOKEN");
+    const twilioSmsFrom = Deno.env.get("TWILIO_SMS_FROM");
+    const twilioWaFrom = Deno.env.get("TWILIO_WHATSAPP_FROM");
+    const fast2SmsKey = Deno.env.get("FAST2SMS_API_KEY");
+
+    if (twilioSid && twilioToken && twilioSmsFrom) {
+      channelResults.sms = await sendTwilioChannel({
+        channel: "sms",
+        accountSid: twilioSid,
+        authToken: twilioToken,
+        from: twilioSmsFrom,
+        recipients: ownerPhones,
+        body: alertText,
+      });
+    } else if (fast2SmsKey) {
+      channelResults.sms = await sendFast2Sms({
+        apiKey: fast2SmsKey,
+        recipients: ownerPhones,
+        body: alertText,
+      });
+    } else {
+      console.log("SMS credentials (TWILIO_SMS_FROM or FAST2SMS_API_KEY) not set.");
+    }
+
+    if (twilioSid && twilioToken && twilioWaFrom) {
+      channelResults.whatsapp = await sendTwilioChannel({
+        channel: "whatsapp",
+        accountSid: twilioSid,
+        authToken: twilioToken,
+        from: twilioWaFrom,
+        recipients: ownerPhones,
+        body: alertText,
+      });
+    } else {
+      console.log("WhatsApp credentials (TWILIO_WHATSAPP_FROM) not set.");
+    }
+
+    const activeStatuses = Object.values(channelResults)
+      .map((c) => c.status)
+      .filter((s) => s !== "unconfigured");
+
+    let notificationStatus: "delivered" | "failed" | "unconfigured" = "unconfigured";
+    if (activeStatuses.some((s) => s === "delivered" || s === "partial")) {
+      notificationStatus = "delivered";
+    } else if (activeStatuses.length > 0) {
+      notificationStatus = "failed";
+    }
+
+    await supabase
+      .from("inquiries")
+      .update({
+        notification_status: notificationStatus,
+        metadata: {
+          user_agent: req.headers.get("user-agent") || "unknown",
+          submitted_at: new Date().toISOString(),
+          owner_phones: ownerPhones,
+          notifications: channelResults,
+        },
+      })
+      .eq("id", inquiryId);
 
     // 7. Successful Response
     return new Response(
@@ -332,6 +547,11 @@ serve(async (req: Request) => {
         product_id: finalProductId,
         product_name: finalProductName,
         notification_status: notificationStatus,
+        notifications: {
+          email: channelResults.email.status,
+          sms: channelResults.sms.status,
+          whatsapp: channelResults.whatsapp.status,
+        },
         message: "Your inquiry has been successfully recorded in our vault system. A senior jeweller from Kashinathsa Y. Khatawate Jewellers will be in touch shortly.",
       }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
